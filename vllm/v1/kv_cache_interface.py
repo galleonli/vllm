@@ -637,8 +637,8 @@ class KVCacheTensor:
     `block_stride = page`); block-outermost layouts make each block a
     block of all layers' pages (`layer_stride = page`, `block_stride` =
     the packed block). Tensors whose address ranges overlap
-    alias the same bytes: cache groups overlay each other, which is sound
-    because a block ID is owned by one group at a time.
+    alias the same bytes. A writable block ID belongs to one group. Compatible
+    loop groups may share read-only prefix pages at matching layer offsets.
     """
 
     size: int  # total size of the backing allocation in bytes

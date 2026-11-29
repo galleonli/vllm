@@ -44,6 +44,10 @@ print(reply.choices[0].text)
 
 The checkpoint default is three passes. An omitted request depth uses that default, so a server capped below three requires an explicit depth. Each scheduling step runs one depth. The service includes depth in prefix-cache keys. It builds separate cache groups for the fixed layers and each loop visit, and allocates blocks for the groups a request uses. Decode CUDA graphs are keyed by batch shape and depth. On SM120 the server warms the Inkling2 expert and attention kernels during startup. The original fixed-depth HF override selects the legacy serving path.
 
+For experimental cross-depth prefix reuse, add `--enable-prefix-caching --loop-prefix-reuse down` or `--enable-prefix-caching --loop-prefix-reuse full` to the launch command. The default `off` uses same-depth prefix caching. A `down` lookup can read the fixed layers and the required loop passes from a deeper source. A `full` lookup can also read a shallower source. Each missing pass then refers to that source's final pass, including its convolution state. The fixed tail layers always retain the states computed at the source depth. Both modes prefer a same-depth hit. On a miss they choose the longest available alternative, breaking ties by distance in depth and then by lower depth.
+
+The block table of each active group holds a reference to every live source page it reads. Before aliasing a later pass, the service checks the layer identity, page specification, allocation policy, byte offset and block stride of its source. Each group allocates its own suffix pages. A writable partial page takes a private copy, with both endpoints retained until the worker has run the copy. Cross-depth continuations keep their suffixes private because those states depend on the original source depth. Client cache salts still isolate prefixes.
+
 ## About
 
 vLLM is a fast and easy-to-use library for LLM inference and serving.

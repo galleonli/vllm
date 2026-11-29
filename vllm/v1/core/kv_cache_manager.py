@@ -128,6 +128,45 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
 
+def _loop_source_groups(config: KVCacheConfig) -> dict[int, tuple[int, ...]]:
+    """Map later visits to the same physical byte ranges in the source's last pass."""
+    addresses = {
+        layer: (tensor.offset + i * tensor.layer_stride, tensor.block_stride)
+        for tensor in config.kv_cache_tensors
+        for i, layer in enumerate(tensor.layers)
+    }
+    signatures = []
+    groups = config.kv_cache_groups
+    for group in groups:
+        suffix = f".pass{group.min_loop_depth - 1}"
+        layers = tuple(
+            sorted(
+                (name.removesuffix(suffix), spec, addresses[name])
+                for name, spec in group.kv_cache_specs.items()
+            )
+        )
+        signatures.append((group.manager_config, group.block_size, layers))
+    by_depth = {
+        (group.min_loop_depth, signatures[i]): i for i, group in enumerate(groups)
+    }
+    result = {}
+    for depth in sorted({g.min_loop_depth for g in groups}):
+        mapping = []
+        for i, group in enumerate(groups):
+            if group.min_loop_depth <= depth:
+                mapping.append(i)
+            else:
+                source = by_depth.get((depth, signatures[i]))
+                if source is None:
+                    raise ValueError(
+                        f"Cannot alias KV group {i} at depth {depth}: "
+                        "layer owners, manager policy or physical layout differ"
+                    )
+                mapping.append(source)
+        result[depth] = tuple(mapping)
+    return result
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -144,8 +183,13 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        loop_prefix_reuse: str = "off",
     ) -> None:
         self.max_model_len = max_model_len
+        self.loop_prefix_reuse = loop_prefix_reuse
+        self.loop_aliases = (
+            _loop_source_groups(kv_cache_config) if loop_prefix_reuse == "full" else {}
+        )
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
         # always supplies the real value at runtime.
@@ -351,6 +395,41 @@ class KVCacheManager:
                 request.loop_depth,
             )
         )
+
+        source = request.loop_depth
+        if self.loop_prefix_reuse != "off" and request.loop_depth is not None:
+            target = request.loop_depth
+            if num_new_computed_tokens == 0:
+                candidates = sorted(
+                    self.coordinator.num_groups_by_depth,
+                    key=lambda depth: (abs(depth - target), depth),
+                )
+                for depth in candidates:
+                    if depth == target or (
+                        depth < target and self.loop_prefix_reuse != "full"
+                    ):
+                        continue
+                    hits, length, uncached = self.coordinator.find_longest_cache_hit(
+                        request.block_hashes_at_depth(depth),
+                        max_cache_hit_length,
+                        request.num_tokens,
+                        min(depth, target),
+                    )
+                    if length > num_new_computed_tokens:
+                        computed_blocks = hits
+                        num_new_computed_tokens = length
+                        num_uncached = uncached
+                        source = depth
+                        if length == max_cache_hit_length:
+                            break
+                if source < target:
+                    active = self.coordinator.active_group_count(target)
+                    computed_blocks = tuple(
+                        computed_blocks[src] if i < active else []
+                        for i, src in enumerate(self.loop_aliases[source])
+                    )
+        request.loop_prefix_source_depth = source if num_new_computed_tokens else None
+        request.loop_prefix_hit_tokens = num_new_computed_tokens
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
@@ -577,6 +656,29 @@ class KVCacheManager:
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
 
+        alias_discount = 0
+        source = request.loop_prefix_source_depth
+        if (
+            new_computed_blocks is not None
+            and source is not None
+            and request.loop_depth is not None
+            and source < request.loop_depth
+        ):
+            # A free cached source page leaves the shared free list only on its
+            # first touch. The per-group estimate otherwise charges every alias.
+            for i in range(
+                self.coordinator.active_group_count(source),
+                self.coordinator.active_group_count(request.loop_depth),
+            ):
+                manager = self.coordinator.single_type_managers[i]
+                skipped = (
+                    manager.get_num_skipped_tokens(total_computed_tokens)
+                    // manager.block_size
+                )
+                alias_discount += sum(
+                    not block.is_null and block.ref_cnt == 0
+                    for block in new_computed_block_list[i][skipped:]
+                )
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
@@ -594,7 +696,7 @@ class KVCacheManager:
                 prefill_end=prefill_end,
                 loop_depth=request.loop_depth,
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
+            required_blocks = num_blocks_to_allocate - alias_discount + watermark_blocks
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
@@ -637,7 +739,7 @@ class KVCacheManager:
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
+        required_blocks = num_blocks_to_allocate - alias_discount + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
@@ -691,7 +793,7 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.cache_blocks(request, num_tokens_to_cache)
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -861,7 +963,12 @@ class KVCacheManager:
                 that are already cached and tokens to be cached.
 
         """
-        if self.enable_caching:
+        # A suffix computed from another depth's tail states is not a
+        # canonical target-depth prefix. Keep those writable blocks private.
+        if self.enable_caching and (
+            request.loop_prefix_source_depth is None
+            or request.loop_prefix_source_depth == request.loop_depth
+        ):
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(

@@ -5,6 +5,7 @@ import enum
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -107,6 +108,8 @@ class Request:
             else None
         )
         self.last_loop_service = self.arrival_time
+        self.loop_prefix_source_depth: int | None = None
+        self.loop_prefix_hit_tokens = 0
 
         self.status = RequestStatus.WAITING
         self.events: list[EngineCoreEvent] = []
@@ -308,6 +311,18 @@ class Request:
             self._all_token_ids.extend(token_ids)
 
         self.update_block_hashes()
+
+    def block_hashes_at_depth(self, source_depth: int) -> list["BlockHash"]:
+        """Hash this exact prefix in the original source request's namespace."""
+        assert self._block_hasher is not None
+        prefix = f"vllm.loop_depth:{self.loop_depth}:"
+        assert self.cache_salt is not None and self.cache_salt.startswith(prefix)
+        source = copy(self)
+        source.cache_salt = (
+            f"vllm.loop_depth:{source_depth}:{self.cache_salt[len(prefix) :]}"
+        )
+        source.block_hashes = []
+        return self._block_hasher(source)
 
     def update_block_hashes(self) -> None:
         """Compute block hashes for any new full blocks and append them."""

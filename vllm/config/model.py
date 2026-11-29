@@ -366,6 +366,8 @@ class ModelConfig:
     (stored in `~/.cache/huggingface/token`)."""
     max_loop_passes: int | None = Field(default=None, ge=1)
     """Maximum request depth for variable-loop Inkling2 checkpoints."""
+    loop_prefix_reuse: Literal["off", "down", "full"] = "off"
+    """Allow a variable-loop request to reuse prefixes computed at another depth."""
     hf_overrides: HfOverrides = field(default_factory=dict)
     """If a dictionary, contains arguments to be forwarded to the Hugging Face
     config. If a callable, it is called to update the HuggingFace config."""
@@ -743,6 +745,8 @@ class ModelConfig:
                 "--max-loop-passes requires a variable-loop checkpoint "
                 "without a fixed loop_num_passes override"
             )
+        if self.loop_prefix_reuse != "off" and (not varloop or fixed is not None):
+            raise ValueError("--loop-prefix-reuse requires a variable-loop service")
         if varloop and fixed is None:
             if self.max_loop_passes is None:
                 self.max_loop_passes = loop["num_passes"]
