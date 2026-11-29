@@ -703,6 +703,8 @@ class KVCacheGroup:
     # The whole group's distinct specs, set on a group projected onto a
     # pipeline stage.
     unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
+    # Smallest request loop depth that visits this group.
+    min_loop_depth: int = 1
 
     @classmethod
     def from_layers(

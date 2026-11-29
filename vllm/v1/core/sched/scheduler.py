@@ -1254,7 +1254,9 @@ class Scheduler(SchedulerInterface):
                             # computed blocks so it is not adopted from the cache.
                             new_computed_blocks = (
                                 self.kv_cache_manager.truncate_computed_blocks(
-                                    new_computed_blocks, block_aligned_local
+                                    new_computed_blocks,
+                                    block_aligned_local,
+                                    request.loop_depth,
                                 )
                             )
                             num_new_local_computed_tokens = block_aligned_local

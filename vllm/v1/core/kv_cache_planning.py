@@ -1574,6 +1574,25 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         A model implementing `SupportsKVCacheGrouping` owns the grouping
         decision; otherwise the default grouping is used.
         """
+        if vllm_config.model_config.max_loop_passes is not None:
+            # Keep each visit independently addressable. Give the fixed layers
+            # and first core visit separate groups too, so a physical block
+            # has the same stride at every configured maximum.
+            loop = vllm_config.model_config.hf_text_config.loop_config
+            stages: dict[int, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+            for name, config in layer_configs.items():
+                parts = name.split(".")
+                layer = int(parts[parts.index("layers") + 1])
+                stage = 0
+                if loop["core_start"] <= layer < loop["core_end"]:
+                    suffix = parts[-1]
+                    stage = 1 + (int(suffix[4:]) if suffix.startswith("pass") else 0)
+                stages[stage][name] = config
+            return [
+                replace(group, min_loop_depth=max(1, stage))
+                for stage in sorted(stages)
+                for group in get_kv_cache_groups(vllm_config, stages[stage])
+            ]
         if not vllm_config.model_config.supports_kv_cache_grouping:
             return get_kv_cache_groups(vllm_config, layer_configs)
         if vllm_config.attention_config.hisparse_config is not None:

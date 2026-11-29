@@ -269,7 +269,7 @@ class KVCacheManager:
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes, request.num_tokens - 1, loop_depth=request.loop_depth
         )
         return num_computed_tokens
 
@@ -285,8 +285,12 @@ class KVCacheManager:
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
         num_blocks = num_tokens // block_size
-        while num_blocks < max_blocks and self.block_pool.get_cached_block(
-            block_hashes[num_blocks], self.prefix_probe_group_ids
+        active = self.coordinator.active_group_count(request.loop_depth)
+        probe_groups = [i for i in self.prefix_probe_group_ids if i < active]
+        while (
+            probe_groups
+            and num_blocks < max_blocks
+            and self.block_pool.get_cached_block(block_hashes[num_blocks], probe_groups)
         ):
             num_blocks += 1
         return num_blocks * block_size
@@ -341,7 +345,10 @@ class KVCacheManager:
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length, request.num_tokens
+                request.block_hashes,
+                max_cache_hit_length,
+                request.num_tokens,
+                request.loop_depth,
             )
         )
 
@@ -402,7 +409,10 @@ class KVCacheManager:
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-            request.block_hashes, max_cache_hit_length, request.num_tokens
+            request.block_hashes,
+            max_cache_hit_length,
+            request.num_tokens,
+            request.loop_depth,
         )
         if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits):
             # A lagging group hit deeper than full attention means its
@@ -413,7 +423,8 @@ class KVCacheManager:
         num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        active = coordinator.active_group_count(request.loop_depth)
+        return blocks, num_local, 0, min(per_group_hits[:active]) < num_local
 
     def allocate_slots(
         self,
@@ -581,6 +592,7 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                loop_depth=request.loop_depth,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
@@ -619,6 +631,7 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
+            loop_depth=request.loop_depth,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -653,6 +666,7 @@ class KVCacheManager:
                 num_external_computed_tokens=num_external_computed_tokens,
                 num_tokens_main_model=num_tokens_main_model,
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
+                loop_depth=request.loop_depth,
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(
@@ -660,6 +674,7 @@ class KVCacheManager:
             num_tokens_need_slot,
             num_tokens_main_model,
             num_encoder_tokens,
+            loop_depth=request.loop_depth,
         )
 
         # P/D: delay caching blocks if we have to recv from
@@ -813,7 +828,10 @@ class KVCacheManager:
             self.kv_cache_config.kv_cache_groups,
             self.get_blocks(request.request_id).blocks,
         ):
-            if not group.prefix_cacheable:
+            if not group.prefix_cacheable or (
+                request.loop_depth is not None
+                and group.min_loop_depth > request.loop_depth
+            ):
                 continue
             if issubclass(group.manager_cls, CrossAttentionManager):
                 # Cross-attention groups are not prefix cached.
@@ -853,7 +871,10 @@ class KVCacheManager:
         return KVCacheBlocks(blocks) if any(blocks) else self.empty_kv_cache_blocks
 
     def truncate_computed_blocks(
-        self, blocks: KVCacheBlocks, num_computed_tokens: int
+        self,
+        blocks: KVCacheBlocks,
+        num_computed_tokens: int,
+        loop_depth: int | None = None,
     ) -> KVCacheBlocks:
         """Return a lookup-result view truncated at an aligned token endpoint.
 
@@ -868,7 +889,9 @@ class KVCacheManager:
             self.kv_cache_config.kv_cache_groups,
             strict=True,
         ):
-            if not group.prefix_cacheable:
+            if not group.prefix_cacheable or (
+                loop_depth is not None and group.min_loop_depth > loop_depth
+            ):
                 # Scratch groups (e.g. the CSA compressor ring) hold a fixed
                 # block covering no token range, so a lookup result never
                 # carries computed blocks for them and their block size does
@@ -903,7 +926,7 @@ class KVCacheManager:
             if mgr.records_new_block_ids:
                 assert start_token % mgr.block_size == 0
                 start_idx = start_token // mgr.block_size
-                blocks = mgr.req_to_blocks[request_id]
+                blocks = mgr.req_to_blocks.get(request_id, [])
                 mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
 
     def take_kv_cache_block_copies(
