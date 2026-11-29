@@ -476,11 +476,30 @@ class InputProcessor:
             prompt_embeds = None
             prompt_is_token_ids = None
 
+        cache_salt = decoder_input.get("cache_salt")
         sampling_params = None
         pooling_params = None
         if isinstance(params, SamplingParams):
             # TODO: can we avoid cloning here in multiproc case?
             sampling_params = params.clone()
+            extra = sampling_params.extra_args or {}
+            limit = self.model_config.max_loop_passes
+            if limit is not None:
+                default = self.model_config.hf_text_config.loop_config["num_passes"]
+                depth = extra.get("loop_depth", default)
+                if type(depth) is not int or not 1 <= depth <= limit:
+                    raise VLLMValidationError(
+                        f"Expected integer loop_depth in [1, {limit}], got {depth!r}",
+                        parameter="vllm_xargs.loop_depth",
+                    )
+                sampling_params.extra_args = {**extra, "loop_depth": depth}
+                # Also partitions hashes precomputed by the frontend.
+                cache_salt = f"vllm.loop_depth:{depth}:{cache_salt or ''}"
+            elif "loop_depth" in extra:
+                raise VLLMValidationError(
+                    "loop_depth requires a variable-loop service",
+                    parameter="vllm_xargs.loop_depth",
+                )
             # Resolve on the request-local copy: `params` may be shared across
             # prompts, requests and even engines by the caller.
             assert watermarking is not None
@@ -586,7 +605,7 @@ class InputProcessor:
             pooling_params=pooling_params,
             arrival_time=arrival_time,
             lora_request=lora_request,
-            cache_salt=decoder_input.get("cache_salt"),
+            cache_salt=cache_salt,
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             trace_headers=trace_headers,

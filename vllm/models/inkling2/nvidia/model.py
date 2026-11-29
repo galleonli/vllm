@@ -747,6 +747,8 @@ class Inkling2ForConditionalGeneration(
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.model.embed_input_ids(input_ids)
+        if "loop_depth" in kwargs:
+            return self.model(positions, inputs_embeds, loop_depth=kwargs["loop_depth"])
         return self.model(positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

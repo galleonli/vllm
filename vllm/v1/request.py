@@ -101,6 +101,13 @@ class Request:
             )
         self.arrival_time = arrival_time if arrival_time is not None else time.time()
 
+        self.loop_depth: int | None = (
+            sampling_params.extra_args.get("loop_depth")
+            if sampling_params and sampling_params.extra_args
+            else None
+        )
+        self.last_loop_service = self.arrival_time
+
         self.status = RequestStatus.WAITING
         self.events: list[EngineCoreEvent] = []
         self.stop_reason: int | str | None = None

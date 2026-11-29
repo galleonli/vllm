@@ -19,6 +19,31 @@ For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
 
 ---
 
+## Per-request loop depth
+
+This branch adds request-level loop depth for the variable-loop Inkling2 checkpoint on the V1 GPU model runner. Start the service from this build:
+
+```bash
+vllm serve thinkingmachines/TML-d24-varloop-research \
+  --revision 91a57fe2b779bbd12c0f74d1f518cbd5b84e8d0d \
+  --served-model-name tml --max-loop-passes 5
+```
+
+With the OpenAI Python client:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="local")
+reply = client.completions.create(
+    model="tml", prompt="The capital of France is", max_tokens=12,
+    temperature=0, extra_body={"vllm_xargs": {"loop_depth": 2}},
+)
+print(reply.choices[0].text)
+```
+
+The checkpoint default is three passes. An omitted request depth uses that default, so a server capped below three requires an explicit depth. Each scheduling step runs one depth. The service includes depth in prefix-cache keys and reserves the maximum-depth KV layout for every request. Shorter requests run the decoder eagerly. The original fixed-depth HF override selects the legacy serving path.
+
 ## About
 
 vLLM is a fast and easy-to-use library for LLM inference and serving.

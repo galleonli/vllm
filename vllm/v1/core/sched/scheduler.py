@@ -424,6 +424,7 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        self.loop_depth_misses: dict[int, int] = {}
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -724,6 +725,34 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _pick_loop_depth(self) -> int | None:
+        if self.vllm_config.model_config.max_loop_passes is None:
+            return None
+        candidates = (
+            req
+            for req in self.running
+            if not self._needs_no_more_steps(req)
+            and self.current_step >= req.next_decode_eligible_step
+        )
+        if (
+            len(self.running) + self.num_waiting_for_streaming_input
+            < self.max_num_active_reqs
+        ):
+            candidates = itertools.chain(candidates, self.kv_holding_waiting)
+            if self._pause_state == PauseState.UNPAUSED:
+                candidates = itertools.chain(
+                    candidates, self.waiting, self.async_kv_waiting
+                )
+        oldest = min(
+            candidates,
+            key=lambda req: (
+                self.loop_depth_misses.get(req.loop_depth, 0),
+                req.last_loop_service,
+            ),
+            default=None,
+        )
+        return oldest.loop_depth if oldest else None
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -802,10 +831,15 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        loop_depth = self._pick_loop_depth()
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if loop_depth is not None and request.loop_depth != loop_depth:
+                req_index += 1
+                continue
             if input_budget <= draft_slots:
                 break
 
@@ -1120,6 +1154,9 @@ class Scheduler(SchedulerInterface):
                     break
 
                 request = request_queue.peek_request()
+                if loop_depth is not None and request.loop_depth != loop_depth:
+                    skip_request(request_queue)
+                    continue
                 request_id = request.request_id
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
@@ -1783,7 +1820,18 @@ class Scheduler(SchedulerInterface):
                 len(num_scheduled_tokens)
             ]
 
+        if loop_depth is not None:
+            if num_scheduled_tokens:
+                self.loop_depth_misses.clear()
+                served = time.time()
+                for rid in num_scheduled_tokens:
+                    self.requests[rid].last_loop_service = served
+            else:
+                # Retry blocked admissions after other depths have had a turn.
+                self.loop_depth_misses[loop_depth] = self.current_step
+
         scheduler_output = SchedulerOutput(
+            loop_depth=loop_depth,
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,

@@ -145,6 +145,7 @@ class Inkling2LoopModel(Inkling2Model):
         # Serving options set through --hf-overrides skip the constructor.
         config.check_loop_options()
         super().__init__(config, quant_config, prefix)
+        self.capture_depth = config.num_loop_passes
         self.loop_core = config.loop_core_layers
         self.hidden_size = config.hidden_size
         # Message pseudo-queries (raw), two per core layer: attn/mlp and k/v.
@@ -319,14 +320,17 @@ class Inkling2LoopModel(Inkling2Model):
         return num_blocks, outputs
 
     def forward(
-        self, positions: torch.Tensor, inputs_embeds: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor,
+        loop_depth: int | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Prelude, `num_passes` core passes, then the coda. Each sublayer's
         short conv runs fused with the next AttnRes mix (and small batches
         with its all-reduce)."""
         num_tokens, hidden = inputs_embeds.shape
         core = self.loop_core
-        num_passes = self.config.num_loop_passes
+        num_passes = self.capture_depth if loop_depth is None else loop_depth
         stack = inputs_embeds.new_empty(
             (self._max_loop_blocks() + 1, num_tokens, hidden)
         )

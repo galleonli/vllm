@@ -364,6 +364,8 @@ class ModelConfig:
     """The token to use as HTTP bearer authorization for remote files . If
     `True`, will use the token generated when running `hf auth login`
     (stored in `~/.cache/huggingface/token`)."""
+    max_loop_passes: int | None = Field(default=None, ge=1)
+    """Maximum request depth for variable-loop Inkling2 checkpoints."""
     hf_overrides: HfOverrides = field(default_factory=dict)
     """If a dictionary, contains arguments to be forwarded to the Hugging Face
     config. If a callable, it is called to update the HuggingFace config."""
@@ -731,6 +733,20 @@ class ModelConfig:
         if dict_overrides:
             self._apply_dict_overrides(hf_config, dict_overrides)
         self.hf_text_config = get_hf_text_config(self.hf_config)
+        loop = getattr(self.hf_text_config, "loop_config", None)
+        varloop = (
+            self.hf_config.model_type == "inkling2_loop" and loop and loop["is_varloop"]
+        )
+        fixed = getattr(self.hf_text_config, "loop_num_passes", None)
+        if self.max_loop_passes is not None and (not varloop or fixed is not None):
+            raise ValueError(
+                "--max-loop-passes requires a variable-loop checkpoint "
+                "without a fixed loop_num_passes override"
+            )
+        if varloop and fixed is None:
+            if self.max_loop_passes is None:
+                self.max_loop_passes = loop["num_passes"]
+            self.hf_text_config.loop_num_passes = self.max_loop_passes
         self.model_arch_config = self.get_model_arch_config()
         self.attention_chunk_size = getattr(
             self.hf_text_config, "attention_chunk_size", None

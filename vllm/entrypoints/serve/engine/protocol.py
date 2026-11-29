@@ -10,6 +10,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    field_validator,
     model_validator,
 )
 
@@ -40,6 +41,18 @@ class OpenAIBaseModel(BaseModel):
 
     # Cache class field names
     field_names: ClassVar[set[str] | None] = None
+
+    @field_validator("vllm_xargs", mode="before", check_fields=False)
+    @classmethod
+    def validate_loop_depth_type(cls, value):
+        # The generic extension schema otherwise coerces JSON true to integer 1.
+        if (
+            isinstance(value, dict)
+            and "loop_depth" in value
+            and type(value["loop_depth"]) is not int
+        ):
+            raise ValueError("vllm_xargs.loop_depth must be an integer")
+        return value
 
     @model_validator(mode="wrap")
     @classmethod

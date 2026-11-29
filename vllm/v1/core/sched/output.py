@@ -282,6 +282,8 @@ class SchedulerOutput:
         default_factory=dict
     )
 
+    loop_depth: int | None = None
+
     # Optional scheduling-time snapshot, before worker-side token adjustments.
     iteration_details: IterationDetails | None = None
 
