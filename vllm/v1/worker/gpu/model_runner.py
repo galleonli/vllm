@@ -1923,10 +1923,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
-        depth = scheduler_output.loop_depth
-        # A graph captured at the allocation depth includes its full visit list.
-        short_loop = depth is not None and depth != self.model_config.max_loop_passes
-        skip_compiled = short_loop
+        depth = scheduler_output.loop_depth or self.model_config.max_loop_passes
+        skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
@@ -1950,6 +1948,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+
+        if depth is not None:
+            # Match the shape selected across ranks with its captured visit list.
+            batch_desc = replace(batch_desc, loop_depth=depth)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2135,7 +2137,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # values above.
             **self.model_state.prepare_inputs(input_batch, self.req_states),
         }
-        if depth is not None and batch_desc.cg_mode == CUDAGraphMode.NONE:
+        if depth is not None:
             model_inputs["loop_depth"] = depth
         if not self.is_first_pp_rank:
             # Update for non-first PP ranks.
@@ -2188,6 +2190,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
                 num_active_loras=batch_desc.num_active_loras,
+                loop_depth=batch_desc.loop_depth,
             )
 
             with set_forward_context(

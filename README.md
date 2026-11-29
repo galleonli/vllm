@@ -42,7 +42,7 @@ reply = client.completions.create(
 print(reply.choices[0].text)
 ```
 
-The checkpoint default is three passes. An omitted request depth uses that default, so a server capped below three requires an explicit depth. Each scheduling step runs one depth. The service includes depth in prefix-cache keys and reserves the maximum-depth KV layout for every request. Shorter requests run the decoder eagerly. The original fixed-depth HF override selects the legacy serving path.
+The checkpoint default is three passes. An omitted request depth uses that default, so a server capped below three requires an explicit depth. Each scheduling step runs one depth. The service includes depth in prefix-cache keys. It builds separate cache groups for the fixed layers and each loop visit, and allocates blocks for the groups a request uses. Decode CUDA graphs are keyed by batch shape and depth. On SM120 the server warms the Inkling2 expert and attention kernels during startup. The original fixed-depth HF override selects the legacy serving path.
 
 ## About
 

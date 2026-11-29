@@ -51,6 +51,8 @@ class BatchDescriptor:
     (like fused_moe_lora) whose grid size depends on num_active_loras
     to be properly captured.
     """
+    loop_depth: int | None = None
+    """Number of loop passes captured for variable-depth models."""
 
 
 def _compute_sp_num_tokens(

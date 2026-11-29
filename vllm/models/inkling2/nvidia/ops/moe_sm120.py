@@ -14,7 +14,7 @@ from .block_scales import _scale_offsets
 from .trtllm_bmm import ExpertPlan
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["MAX_CTAS"])
 def _expert_gemm(
     Act,
     ActScale,
@@ -24,7 +24,7 @@ def _expert_gemm(
     ExpertScale,
     Out,
     Tiles,
-    MAX_CTAS: tl.constexpr,
+    MAX_CTAS,
     N: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,
@@ -90,7 +90,7 @@ def _expand_scales(scales):
     return tl.reshape(scales, (rows, groups * 32))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["MAX_CTAS"])
 def _mxfp8_gemm(
     Act,
     ActScale,
@@ -99,7 +99,7 @@ def _mxfp8_gemm(
     ExpertScale,
     Out,
     Tiles,
-    MAX_CTAS: tl.constexpr,
+    MAX_CTAS,
     N: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,

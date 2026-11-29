@@ -169,6 +169,117 @@ def _warmup_ll_bf16_router_gemm(model: torch.nn.Module) -> None:
     )
 
 
+@torch.inference_mode()
+def _warmup_inkling2_sm120(worker: "Worker") -> None:
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        triton_scalar_specialization_rep,
+    )
+    from vllm.models.inkling.nvidia.ops.sconv import sconv_seq_metadata
+    from vllm.models.inkling2.nvidia.moe import Inkling2MoE
+    from vllm.models.inkling2.nvidia.ops.activation import LAUNCH_DEPENDENTS_MAX_ROWS
+    from vllm.models.inkling2.nvidia.ops.linear import TMA_MIN_TOKENS
+    from vllm.models.inkling2.nvidia.ops.moe import (
+        FUSED_ROUTING_MAX_TOKENS,
+        LAUNCH_DEPENDENTS_MAX_TOKENS,
+        NVFP4_SCATTER_MIN_TOKENS,
+    )
+
+    from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
+
+    modules = {}
+    for module in worker.get_model().modules():
+        if isinstance(module, Inkling2MoE) and module.experts.sm120:
+            e = module.experts
+            if not e.humming_nvfp4:
+                key = (e.nvfp4, e.shapes, e.num_experts, e.topk, e.gate_cap, e.up_cap)
+                modules.setdefault(key, module)
+    if not modules:
+        return
+
+    max_tokens = worker.scheduler_config.max_num_batched_tokens
+    # Decode split counts depend on the request count. Exercise small GEMMs
+    # and attention together, including sizes between CUDA graph buckets.
+    for n in range(1, min(worker.scheduler_config.max_num_seqs, max_tokens) + 1):
+        _, hidden = worker.model_runner._dummy_run(n, is_profile=True)
+        if hidden is not None and n <= 16:
+            worker.get_model().compute_logits(hidden)
+
+    # Mixed steps can have one request with many tokens, or a generic request
+    # count with an aligned token count. Both actual and graph-padded counts
+    # enter the metadata kernel signature independently.
+    seq_shapes = set()
+    max_reqs = min(worker.scheduler_config.max_num_seqs, max_tokens)
+    max_metadata = min(max_tokens, max_reqs + 32)
+    seq_idx = torch.empty(max_metadata, dtype=torch.int32, device=worker.device)
+    query_start = torch.empty_like(seq_idx)
+    for nreq in range(1, max_reqs + 1):
+        qsl = torch.arange(nreq + 1, dtype=torch.int32, device=worker.device)
+        for n in (nreq, nreq + 1, (nreq + 15) // 16 * 16):
+            for padded in (n, n + 1, (n + 15) // 16 * 16):
+                if padded > max_metadata:
+                    continue
+                key = tuple(
+                    triton_scalar_specialization_rep(x)
+                    for x in (nreq, n, padded, (nreq - 1).bit_length())
+                )
+                if key in seq_shapes:
+                    continue
+                seq_shapes.add(key)
+                qsl[-1] = n
+                sconv_seq_metadata(qsl, nreq, n, seq_idx, query_start, padded)
+
+    # These real scheduler steps take the prefill attention path and sample a
+    # cached decode beside it. The convolution tile changes above 256 tokens
+    # and its Q/R prologue splits at 2048. Exercise both scalar alignments.
+    max_depth = worker.model_config.max_loop_passes
+    depths = range(1, max_depth + 1) if max_depth else (None,)
+    for depth in depths:
+        def execute_at_depth(step):
+            step.loop_depth = depth
+            return worker.execute_model(step)
+
+        for n in (128, 129, 256, 257, 272, 2048, 2049):
+            if n <= max_tokens:
+                run_mixed_prefill_decode_warmup(
+                    worker.model_runner, execute_at_depth, worker.sample_tokens, n,
+                    # The served top-two logprobs plus the observed token
+                    # require a separate four-lane log-softmax gather.
+                    prompt_logprobs=(
+                        2 if n == 128 and depth == depths[0]
+                        and worker.model_config.max_logprobs not in (0, 1) else None
+                    ),
+                    prefill_only_fallback=True,
+                )
+
+    for module in modules.values():
+        e = module.experts
+        device = module.gate.weight.device
+        seen = set()
+        for n in range(1, max_tokens + 1):
+            p = e.plan(n)
+            rows = n * e.topk
+            # The backing storage has exact size. Only the placement scan's
+            # power-of-two width and the sliced row-count pointer's alignment
+            # enter the JIT key. Token counts specialize on 1 or divisibility.
+            signature = (
+                p.tile, (p.max_ctas - 1).bit_length(), p.max_ctas % 2,
+                n == 1, n % 16 == 0, n <= FUSED_ROUTING_MAX_TOKENS, n <= 128,
+                n <= LAUNCH_DEPENDENTS_MAX_TOKENS, n < 512, n < TMA_MIN_TOKENS,
+                n < NVFP4_SCATTER_MIN_TOKENS, n < 4096,
+                rows <= 512, rows <= LAUNCH_DEPENDENTS_MAX_ROWS, rows <= 16384,
+            )
+            if signature in seen:
+                continue
+            seen.add(signature)
+            x = torch.zeros((n, e.hidden_size), device=device, dtype=torch.bfloat16)
+            mask = torch.zeros(n, dtype=torch.bool, device=device)
+            with set_forward_context(None, worker.vllm_config, is_padding=mask):
+                module(x)
+        logger.info("Warmed %d Inkling2 SM120 expert shapes (%s).", len(seen),
+                    "NVFP4" if e.nvfp4 else "MXFP8")
+
+
 def _warmup_skinny_gemm(model: torch.nn.Module) -> None:
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
         SkinnyGemmConfig,
@@ -347,6 +458,13 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     if process_local_only:
         return
+
+    if (
+        enable_jit_warmup
+        and current_platform.is_device_capability_family(120)
+        and "vllm.models.inkling2.nvidia.moe" in sys.modules
+    ):
+        _warmup_inkling2_sm120(worker)
 
     if current_platform.is_rocm():
         from vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup import (

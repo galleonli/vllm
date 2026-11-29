@@ -87,6 +87,7 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    loop_depth: int | None = None
 
 
 def make_cudagraph_stats(
@@ -660,6 +661,16 @@ class ModelCudaGraphManager(CudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
+        max_depth = vllm_config.model_config.max_loop_passes
+        if max_depth is not None:
+            # Shape dispatch and DP padding are depth-independent. Capture each
+            # shape at every depth, longest first for the shared memory pool.
+            for mode, shapes in self._capture_descs.items():
+                self._capture_descs[mode] = [
+                    replace(shape, loop_depth=depth)
+                    for depth in range(max_depth, 0, -1)
+                    for shape in shapes
+                ]
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
@@ -774,6 +785,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 "intermediate_tensors": None,
                 **model_state.prepare_dummy_inputs(num_reqs, num_tokens),
             }
+            if desc.loop_depth is not None:
+                model_inputs["loop_depth"] = desc.loop_depth
             if not self.is_first_pp_rank:
                 # Update for non-first PP ranks.
                 if not requires_raw_input_tokens(model):
@@ -841,6 +854,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     batch_descriptor = BatchDescriptor(
                         num_tokens=num_tokens,
                         num_active_loras=desc.num_active_loras,
+                        loop_depth=desc.loop_depth,
                     )
                 with set_forward_context(
                     attn_metadata,
