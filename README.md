@@ -26,7 +26,8 @@ This branch adds request-level loop depth for the variable-loop Inkling2 checkpo
 ```bash
 vllm serve thinkingmachines/TML-d24-varloop-research \
   --revision 91a57fe2b779bbd12c0f74d1f518cbd5b84e8d0d \
-  --served-model-name tml --max-loop-passes 5
+  --served-model-name tml --max-loop-passes 5 --loop-batching merged \
+  --max-num-seqs 32
 ```
 
 With the OpenAI Python client:
@@ -42,7 +43,7 @@ reply = client.completions.create(
 print(reply.choices[0].text)
 ```
 
-The checkpoint default is three passes. An omitted request depth uses that default, so a server capped below three requires an explicit depth. Each scheduling step runs one depth. The service includes depth in prefix-cache keys. It builds separate cache groups for the fixed layers and each loop visit, and allocates blocks for the groups a request uses. Decode CUDA graphs are keyed by batch shape and depth. On SM120 the server warms the Inkling2 expert and attention kernels during startup. The original fixed-depth HF override selects the legacy serving path.
+The checkpoint default is three passes. An omitted request depth uses that default, so a server capped below three requires an explicit depth. The default `--loop-batching sliced` schedules one depth per step. With `--loop-batching merged`, pure one-token decode steps can schedule several depths. Steps admitting prefills stay depth-homogeneous. On a mixed decode the runner sorts by decreasing depth before it builds the block tables. It replays one prelude, one graph per pass on its active prefix of rows, and one coda. Each segment graph uses its exact number of real rows. Uniform batches retain their existing whole-step graph. This path targets single-GPU serving without speculative decoding. The service includes depth in prefix-cache keys. It builds separate cache groups for the fixed layers and each loop visit, and allocates blocks for the groups a request uses. Decode CUDA graphs are keyed by batch shape and depth. On SM120 the server warms the Inkling2 expert and attention kernels during startup. The original fixed-depth HF override selects the legacy serving path.
 
 For experimental cross-depth prefix reuse, add `--enable-prefix-caching --loop-prefix-reuse down` or `--enable-prefix-caching --loop-prefix-reuse full` to the launch command. The default `off` uses same-depth prefix caching. A `down` lookup can read the fixed layers and the required loop passes from a deeper source. A `full` lookup can also read a shallower source. Each missing pass then refers to that source's final pass, including its convolution state. The fixed tail layers always retain the states computed at the source depth. Both modes prefer a same-depth hit. On a miss they choose the longest available alternative, breaking ties by distance in depth and then by lower depth.
 

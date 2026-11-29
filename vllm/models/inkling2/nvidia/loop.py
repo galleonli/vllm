@@ -319,6 +319,71 @@ class Inkling2LoopModel(Inkling2Model):
             )
         return num_blocks, outputs
 
+    def allocate_segment_state(self, capacity: int):
+        """Buffers shared by the independently replayed decode segments."""
+        shape = (capacity, self.hidden_size)
+        storage = self.layers[0].attn_norm.weight
+        stack = storage.new_zeros((self._max_loop_blocks() + 1, *shape), dtype=torch.bfloat16)
+        first = self.layers[self.loop_core.start].num_attn_inputs
+        tail = self.layers[self.loop_core.stop].num_attn_inputs
+        return (stack, stack.new_zeros(shape), stack.new_zeros((first, *shape)),
+                stack.new_zeros((tail, *shape)), stack.new_zeros(shape))
+
+    def decode_segment(self, segment, input_ids, inputs_embeds, positions, state):
+        """0 = prelude, 1..P = pass, P+1 = coda. Sorted decode rows form nested prefixes."""
+        stack, saved_partial, first_inputs, tail_inputs, output = state
+        n = positions.numel()
+        stack = stack[:, :n]
+        core = self.loop_core
+        prelude_blocks = sum(i % self.block_size == 0 for i in range(core.start))
+        last_blocks = prelude_blocks + sum(i % self.block_size == 0 for i in core)
+        bank = None
+        pass_idx = 0
+        if segment == 0:
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_input_ids(input_ids)
+            stack[0].copy_(inputs_embeds)
+            layers = range(core.start)
+            blocks = 0
+            inputs = None
+        elif segment == self.capture_depth + 1:
+            layers = range(core.stop, len(self.layers))
+            blocks = last_blocks
+            inputs = tail_inputs[:, :n].contiguous()
+        else:
+            layers = core
+            blocks = prelude_blocks
+            pass_idx = segment - 1
+            inputs = first_inputs[:, :n].contiguous()
+            if pass_idx:
+                bank = stack[blocks + 1 : last_blocks + 1].clone()
+                stack[blocks].copy_(saved_partial[:n])
+                inputs = attn_res(
+                    stack[:blocks], stack[blocks], None,
+                    self.attn_res.attn_queries[core.start - 1], None, 0.0, True,
+                )
+        tau = self._log_scaling_tau(positions)
+        workspace = self.allreduce_workspace
+        plan = workspace.plan(n) if workspace is not None else [(False, False)] * 2
+        for i in layers:
+            if i + 1 == len(self.layers):
+                query, norm = self.attn_res.output_query, self.norm
+            else:
+                query = self.attn_res.attn_queries[i]
+                norm = None if pass_idx and i + 1 < core.stop else self.layers[i + 1].attn_norm
+            blocks, inputs = self._run_layer(
+                i, pass_idx, stack, blocks, inputs, bank, query, norm, positions, tau, plan
+            )
+        if segment == 0:
+            saved_partial[:n].copy_(stack[blocks])
+            first_inputs[:, :n].copy_(inputs)
+        elif segment <= self.capture_depth:
+            # A continuation restarts from the prelude and ignores this
+            # provisional coda input. Its completed peers retain theirs.
+            tail_inputs[:, :n].copy_(inputs)
+        else:
+            output[:n].copy_(inputs[0])
+
     def forward(
         self,
         positions: torch.Tensor,

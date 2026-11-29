@@ -612,6 +612,7 @@ class EngineArgs:
     code_revision: str | None = ModelConfig.code_revision
     hf_token: bool | str | None = ModelConfig.hf_token
     max_loop_passes: int | None = get_field(ModelConfig, "max_loop_passes")
+    loop_batching: str = get_field(ModelConfig, "loop_batching")
     loop_prefix_reuse: str = get_field(ModelConfig, "loop_prefix_reuse")
     hf_overrides: HfOverrides = get_field(ModelConfig, "hf_overrides")
     model_class_overrides: dict[str, str] = get_field(
@@ -1019,6 +1020,7 @@ class EngineArgs:
         )
         model_group.add_argument("--config-format", **model_kwargs["config_format"])
         model_group.add_argument("--hf-token", **model_kwargs["hf_token"])
+        model_group.add_argument("--loop-batching", **model_kwargs["loop_batching"])
         model_group.add_argument("--max-loop-passes", **model_kwargs["max_loop_passes"])
         model_group.add_argument(
             "--loop-prefix-reuse", **model_kwargs["loop_prefix_reuse"]
@@ -2031,6 +2033,7 @@ class EngineArgs:
             hf_overrides=self.hf_overrides,
             max_loop_passes=self.max_loop_passes,
             loop_prefix_reuse=self.loop_prefix_reuse,
+            loop_batching=self.loop_batching,
             model_class_overrides=self.model_class_overrides,
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,

@@ -366,6 +366,8 @@ class ModelConfig:
     (stored in `~/.cache/huggingface/token`)."""
     max_loop_passes: int | None = Field(default=None, ge=1)
     """Maximum request depth for variable-loop Inkling2 checkpoints."""
+    loop_batching: Literal["sliced", "merged"] = "sliced"
+    """Batch variable-depth requests together on pure decode steps."""
     loop_prefix_reuse: Literal["off", "down", "full"] = "off"
     """Allow a variable-loop request to reuse prefixes computed at another depth."""
     hf_overrides: HfOverrides = field(default_factory=dict)
@@ -745,6 +747,8 @@ class ModelConfig:
                 "--max-loop-passes requires a variable-loop checkpoint "
                 "without a fixed loop_num_passes override"
             )
+        if self.loop_batching == "merged" and (not varloop or fixed is not None):
+            raise ValueError("--loop-batching merged requires a variable-loop service")
         if self.loop_prefix_reuse != "off" and (not varloop or fixed is not None):
             raise ValueError("--loop-prefix-reuse requires a variable-loop service")
         if varloop and fixed is None:

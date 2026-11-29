@@ -832,7 +832,20 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
-        loop_depth = self._pick_loop_depth()
+        merge_decodes = (
+            self.vllm_config.model_config.loop_batching == "merged"
+            and spec is None
+            and bool(self.running)
+            and all(
+                not r.is_prefill_chunk and r.num_computed_tokens >= r.num_prompt_tokens
+                for r in self.running
+            )
+            and (
+                len(self.running) >= self.max_num_active_reqs
+                or not (self.waiting or self.kv_holding_waiting or self.async_kv_waiting)
+            )
+        )
+        loop_depth = None if merge_decodes else self._pick_loop_depth()
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1154,6 +1167,10 @@ class Scheduler(SchedulerInterface):
                 ):
                     break
 
+                if merge_decodes:
+                    # Preemption can reopen a slot mid-step. Admit on the next
+                    # schedule so a resumed prefill cannot enter this decode batch.
+                    break
                 request = request_queue.peek_request()
                 if loop_depth is not None and request.loop_depth != loop_depth:
                     skip_request(request_queue)
@@ -1833,8 +1850,16 @@ class Scheduler(SchedulerInterface):
                 # Retry blocked admissions after other depths have had a turn.
                 self.loop_depth_misses[loop_depth] = self.current_step
 
+        depths = None
+        if merge_decodes and num_scheduled_tokens:
+            depths = {rid: self.requests[rid].loop_depth for rid in num_scheduled_tokens}
+            unique = set(depths.values())
+            if len(unique) == 1:
+                loop_depth = unique.pop()
+                depths = None
         scheduler_output = SchedulerOutput(
             loop_depth=loop_depth,
+            decode_depths=depths,
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,

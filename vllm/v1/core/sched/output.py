@@ -283,6 +283,7 @@ class SchedulerOutput:
     )
 
     loop_depth: int | None = None
+    decode_depths: dict[str, int] | None = None
 
     # Optional scheduling-time snapshot, before worker-side token adjustments.
     iteration_details: IterationDetails | None = None

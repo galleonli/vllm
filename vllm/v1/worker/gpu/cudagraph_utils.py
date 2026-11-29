@@ -88,6 +88,7 @@ class BatchExecutionDescriptor:
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
     loop_depth: int | None = None
+    loop_segment: int | None = None
 
 
 def make_cudagraph_stats(
@@ -671,6 +672,20 @@ class ModelCudaGraphManager(CudaGraphManager):
                     for depth in range(max_depth, 0, -1)
                     for shape in shapes
                 ]
+        self.segment_descs: dict[tuple[int, int], BatchExecutionDescriptor] = {}
+        self.segment_state = None
+        if vllm_config.model_config.loop_batching == "merged":
+            if not self._capture_descs.get(CUDAGraphMode.FULL) or self.tp_size != 1 or self.dp_size != 1:
+                raise ValueError("Merged loop decode requires FULL decode graphs and a single GPU")
+            assert max_depth is not None
+            for n in range(self.max_num_reqs, 0, -1):
+                for segment in range(max_depth + 2):
+                    desc = BatchExecutionDescriptor(
+                        CUDAGraphMode.FULL, n, n, uniform_token_count=1,
+                        max_query_len=1, loop_segment=segment,
+                    )
+                    self.segment_descs[segment, n] = desc
+            self._capture_descs[CUDAGraphMode.FULL].extend(self.segment_descs.values())
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
@@ -754,6 +769,9 @@ class ModelCudaGraphManager(CudaGraphManager):
                     )
                 for k, v in intermediate_tensors.tensors.items():
                     self.intermediate_tensors[k][:num_tokens] = v
+
+        if self.segment_descs:
+            self.segment_state = model.model.allocate_segment_state(self.max_num_reqs)
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor, warmup: bool
@@ -866,6 +884,13 @@ class ModelCudaGraphManager(CudaGraphManager):
                     batch_descriptor=batch_descriptor,
                     is_padding=is_padding,
                 ):
+                    if desc.loop_segment is not None:
+                        model.model.decode_segment(
+                            desc.loop_segment, model_inputs["input_ids"],
+                            model_inputs["inputs_embeds"], model_inputs["positions"],
+                            self.segment_state,
+                        )
+                        return None
                     if cg_mode == CUDAGraphMode.PIECEWISE:
                         # PIECEWISE graph (compiled PW or breakable, chosen inside
                         # run_pw_graph).
@@ -883,6 +908,19 @@ class ModelCudaGraphManager(CudaGraphManager):
             return forward_fn
 
         super().capture(create_forward_fn, progress_bar_desc)
+
+    def run_loop_segments(self, depths: list[int]) -> torch.Tensor:
+        n = len(depths)
+        max_depth = self.vllm_config.model_config.max_loop_passes
+        get_offloader().sync_prev_onload()
+        self.graphs[self.segment_descs[0, n]].replay()
+        active = n
+        for p in range(1, depths[0] + 1):
+            while depths[active - 1] < p:
+                active -= 1
+            self.graphs[self.segment_descs[p, active]].replay()
+        self.graphs[self.segment_descs[max_depth + 1, n]].replay()
+        return self.segment_state[-1][:n]
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
