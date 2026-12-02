@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -14,9 +14,11 @@ from tests.v1.core.utils import (
     new_sliding_window_layer,
 )
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -324,3 +326,25 @@ def test_http_loop_depth_keeps_strict_integer_type(value):
         CompletionRequest(model="fixture", prompt=[1], vllm_xargs={"loop_depth": value})
     valid = CompletionRequest(model="fixture", prompt=[1], vllm_xargs={"loop_depth": 2})
     assert valid.vllm_xargs == {"loop_depth": 2}
+
+
+def test_default_loop_depth_respects_service_limit():
+    processor = Mock(spec=InputProcessor)
+    processor.model_config = Mock()
+    processor.model_config.max_loop_passes = 2
+    processor.model_config.hf_text_config.loop_config = {"num_passes": 3}
+    processor.vllm_config = Mock()
+    processor.tokenizer = None
+    processor.generation_config_fields = {}
+    processor.renderer = Mock()
+    processor.renderer.get_eos_token_id.return_value = None
+
+    request = InputProcessor.process_inputs(
+        processor,
+        "req",
+        {"type": "token", "prompt_token_ids": [1, 2]},
+        SamplingParams(max_tokens=1),
+        ("generate",),
+    )
+    assert request.sampling_params.extra_args["loop_depth"] == 2
+    assert request.cache_salt == "vllm.loop_depth:2:"

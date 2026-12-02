@@ -486,7 +486,7 @@ class InputProcessor:
             limit = self.model_config.max_loop_passes
             if limit is not None:
                 default = self.model_config.hf_text_config.loop_config["num_passes"]
-                depth = extra.get("loop_depth", default)
+                depth = extra.get("loop_depth", min(default, limit))
                 if type(depth) is not int or not 1 <= depth <= limit:
                     raise VLLMValidationError(
                         f"Expected integer loop_depth in [1, {limit}], got {depth!r}",
