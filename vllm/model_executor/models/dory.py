@@ -4,7 +4,11 @@
 """Dory: normalized latent recurrent transformer."""
 
 import math
+from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import replace
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -35,7 +39,10 @@ from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-from .utils import maybe_prefix
+from .utils import extract_layer_index, maybe_prefix
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 EPS = 1e-6
 
@@ -394,7 +401,55 @@ class DoryModelState(DefaultModelState):
         return tuple(range(1, max_loops + 1))
 
 
+def _uses_loop(number: int, default: int, extra_args: dict[str, Any] | None) -> bool:
+    loops = (extra_args or {}).get("loops")
+    return (default if loops is None else loops) >= number
+
+
 class DoryForCausalLM(nn.Module):
+    @classmethod
+    def get_kv_cache_groups(
+        cls, vllm_config: VllmConfig, layer_configs: dict[str, "KVCacheLayerConfig"]
+    ) -> list["KVCacheGroup"]:
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        config = vllm_config.model_config.hf_config
+        if (
+            not config.max_recurrent_loops
+            or config.recurrent_kv_cache_mode != "per_loop"
+        ):
+            return get_kv_cache_groups(vllm_config, layer_configs)
+
+        # Physical layer indices belong to the always-active input, output or
+        # first pass. Subsequent passes have distinct virtual layer indices.
+        by_pass = defaultdict(dict)
+        for name, layer in layer_configs.items():
+            number = 1 + extract_layer_index(name) // config.num_hidden_layers
+            by_pass[number][name] = layer
+
+        policies = [
+            (number, group)
+            for number, layers in sorted(by_pass.items())
+            for group in get_kv_cache_groups(vllm_config, layers)
+        ]
+        # Physical block IDs share one stride. Equal-width groups pack Dory's
+        # equal-sized attention pages without padding the smaller partitions.
+        width = math.gcd(*(len(group.layer_names) for _, group in policies))
+        groups = []
+        for number, group in policies:
+            active = (
+                partial(_uses_loop, number, config.n_recurrent_loops)
+                if number > 1
+                else None
+            )
+            names = group.layer_names
+            for i in range(0, len(names), width):
+                specs = {
+                    name: group.kv_cache_specs[name] for name in names[i : i + width]
+                }
+                groups.append(replace(group, kv_cache_specs=specs, enabled_for=active))
+        return groups
+
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
