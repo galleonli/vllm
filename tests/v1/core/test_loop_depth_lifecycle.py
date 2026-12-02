@@ -13,6 +13,7 @@ from tests.v1.core.utils import (
     create_scheduler,
     new_sliding_window_layer,
 )
+from vllm.config import VllmConfig
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -348,3 +349,27 @@ def test_default_loop_depth_respects_service_limit():
     )
     assert request.sampling_params.extra_args["loop_depth"] == 2
     assert request.cache_salt == "vllm.loop_depth:2:"
+
+
+@pytest.mark.parametrize(
+    ("batching", "limit", "lora", "speculative", "message"),
+    [
+        ("merged", 3, Mock(), None, "--loop-batching merged is incompatible with LoRA"),
+        (
+            "sliced",
+            3,
+            None,
+            Mock(),
+            "--max-loop-passes is incompatible with speculative decoding",
+        ),
+    ],
+)
+def test_incompatible_loop_service_options(batching, limit, lora, speculative, message):
+    config = Mock(spec=VllmConfig)
+    config.model_config = Mock(
+        is_submodel_config=False, loop_batching=batching, max_loop_passes=limit
+    )
+    config.lora_config = lora
+    config.speculative_config = speculative
+    with pytest.raises(ValueError, match=message):
+        VllmConfig.__post_init__(config)

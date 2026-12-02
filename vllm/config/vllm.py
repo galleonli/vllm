@@ -1628,6 +1628,17 @@ class VllmConfig:
             self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
             return
 
+        if self.model_config is not None:
+            if self.model_config.loop_batching == "merged" and self.lora_config:
+                raise ValueError("--loop-batching merged is incompatible with LoRA")
+            if (
+                self.model_config.max_loop_passes is not None
+                and self.speculative_config is not None
+            ):
+                raise ValueError(
+                    "--max-loop-passes is incompatible with speculative decoding"
+                )
+
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
 
