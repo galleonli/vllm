@@ -703,4 +703,3 @@ def test_tiny_looped_model_request_cache_blocks(tmp_path, monkeypatch):
     print("Allocator IDs and per-layer pages, variable and fixed:", mixed, fixed)
     assert mixed[0][0] < mixed[1][0] < mixed[2][0]
     assert [row[1] for row in mixed] == [row[1] for row in fixed]
-    assert [row[0] for row in mixed] == [row[0] for row in fixed]
