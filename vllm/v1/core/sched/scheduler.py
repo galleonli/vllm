@@ -842,7 +842,9 @@ class Scheduler(SchedulerInterface):
             )
             and (
                 len(self.running) >= self.max_num_active_reqs
-                or not (self.waiting or self.kv_holding_waiting or self.async_kv_waiting)
+                or not (
+                    self.waiting or self.kv_holding_waiting or self.async_kv_waiting
+                )
             )
         )
         loop_depth = None if merge_decodes else self._pick_loop_depth()
@@ -1852,7 +1854,9 @@ class Scheduler(SchedulerInterface):
 
         depths = None
         if merge_decodes and num_scheduled_tokens:
-            depths = {rid: self.requests[rid].loop_depth for rid in num_scheduled_tokens}
+            depths = {
+                rid: self.requests[rid].loop_depth for rid in num_scheduled_tokens
+            }
             unique = set(depths.values())
             if len(unique) == 1:
                 loop_depth = unique.pop()

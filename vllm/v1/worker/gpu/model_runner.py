@@ -2190,7 +2190,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             if scheduler_output.decode_depths:
                 if input_batch.num_tokens != input_batch.num_reqs:
-                    raise RuntimeError("Merged loop graphs require one decode token per request")
+                    raise RuntimeError(
+                        "Merged loop graphs require one decode token per request"
+                    )
                 model_output = self.cudagraph_manager.run_loop_segments(
                     [scheduler_output.decode_depths[rid] for rid in input_batch.req_ids]
                 )
@@ -2198,7 +2200,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             if scheduler_output.decode_depths:
-                raise RuntimeError("Merged loop decode requires FULL CUDA graph coverage")
+                raise RuntimeError(
+                    "Merged loop decode requires FULL CUDA graph coverage"
+                )
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,

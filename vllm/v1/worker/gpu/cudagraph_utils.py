@@ -675,8 +675,14 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.segment_descs: dict[tuple[int, int], BatchExecutionDescriptor] = {}
         self.segment_state = None
         if vllm_config.model_config.loop_batching == "merged":
-            if not self._capture_descs.get(CUDAGraphMode.FULL) or self.tp_size != 1 or self.dp_size != 1:
-                raise ValueError("Merged loop decode requires FULL decode graphs and a single GPU")
+            if (
+                not self._capture_descs.get(CUDAGraphMode.FULL)
+                or self.tp_size != 1
+                or self.dp_size != 1
+            ):
+                raise ValueError(
+                    "Merged loop decode requires FULL decode graphs and a single GPU"
+                )
             assert max_depth is not None
             for n in range(self.max_num_reqs, 0, -1):
                 for segment in range(max_depth + 2):

@@ -184,7 +184,6 @@ def _warmup_inkling2_sm120(worker: "Worker") -> None:
         LAUNCH_DEPENDENTS_MAX_TOKENS,
         NVFP4_SCATTER_MIN_TOKENS,
     )
-
     from vllm.v1.worker.gpu.warmup import run_mixed_prefill_decode_warmup
 
     modules = {}
@@ -235,7 +234,7 @@ def _warmup_inkling2_sm120(worker: "Worker") -> None:
     max_depth = worker.model_config.max_loop_passes
     depths = range(1, max_depth + 1) if max_depth else (None,)
     for depth in depths:
-        def execute_at_depth(step):
+        def execute_at_depth(step, depth=depth):
             step.loop_depth = depth
             return worker.execute_model(step)
 

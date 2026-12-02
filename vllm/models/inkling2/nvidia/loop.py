@@ -323,14 +323,19 @@ class Inkling2LoopModel(Inkling2Model):
         """Buffers shared by the independently replayed decode segments."""
         shape = (capacity, self.hidden_size)
         storage = self.layers[0].attn_norm.weight
-        stack = storage.new_zeros((self._max_loop_blocks() + 1, *shape), dtype=torch.bfloat16)
+        stack = storage.new_zeros(
+            (self._max_loop_blocks() + 1, *shape), dtype=torch.bfloat16
+        )
         first = self.layers[self.loop_core.start].num_attn_inputs
         tail = self.layers[self.loop_core.stop].num_attn_inputs
         return (stack, stack.new_zeros(shape), stack.new_zeros((first, *shape)),
                 stack.new_zeros((tail, *shape)), stack.new_zeros(shape))
 
     def decode_segment(self, segment, input_ids, inputs_embeds, positions, state):
-        """0 = prelude, 1..P = pass, P+1 = coda. Sorted decode rows form nested prefixes."""
+        """0 = prelude, 1..P = pass, P+1 = coda.
+
+        Sorted decode rows form nested prefixes.
+        """
         stack, saved_partial, first_inputs, tail_inputs, output = state
         n = positions.numel()
         stack = stack[:, :n]
@@ -370,9 +375,13 @@ class Inkling2LoopModel(Inkling2Model):
                 query, norm = self.attn_res.output_query, self.norm
             else:
                 query = self.attn_res.attn_queries[i]
-                norm = None if pass_idx and i + 1 < core.stop else self.layers[i + 1].attn_norm
+                norm = (
+                    None if pass_idx and i + 1 < core.stop
+                    else self.layers[i + 1].attn_norm
+                )
             blocks, inputs = self._run_layer(
-                i, pass_idx, stack, blocks, inputs, bank, query, norm, positions, tau, plan
+                i, pass_idx, stack, blocks, inputs, bank, query, norm,
+                positions, tau, plan,
             )
         if segment == 0:
             saved_partial[:n].copy_(stack[blocks])
