@@ -48,7 +48,9 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        has_optional_groups: bool = False,
     ):
+        self.has_optional_groups = has_optional_groups
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
         self.max_num_batched_tokens = max_num_batched_tokens
@@ -218,6 +220,7 @@ class BlockTables:
             num_computed_tokens,
             self.sliding_window_reach,
             self.block_sizes_tensor,
+            OPTIONAL_GROUPS=self.has_optional_groups,
             MASK_SLIDING_WINDOW=mask_sliding_window,
             BLOCK_SIZE=1024,  # type: ignore
         )
@@ -273,6 +276,9 @@ class BlockTables:
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
+            GROUP_LENGTHS=self.num_blocks.gpu,
+            GROUP_STRIDE=self.num_blocks.gpu.stride(0),
+            OPTIONAL_GROUPS=self.has_optional_groups,
             TRITON_BLOCK_SIZE=1024,  # type: ignore
         )
         return slot_mappings[:, :num_tokens_padded]
@@ -302,6 +308,7 @@ def _gather_block_tables_kernel(
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
     MASK_SLIDING_WINDOW: tl.constexpr,
+    OPTIONAL_GROUPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # kv cache group id
@@ -313,16 +320,19 @@ def _gather_block_tables_kernel(
     dst_block_table_ptr = _load_ptr(dst_block_table_ptrs + group_id, tl.int32)
     dst_row_ptr = dst_block_table_ptr + batch_idx * stride
 
-    if batch_idx >= num_reqs:
-        # Zero out padded rows.
+    padded = batch_idx >= num_reqs
+    req_idx = tl.load(batch_idx_to_req_idx + batch_idx, mask=~padded, other=0)
+    group_num_blocks_ptr = num_blocks_ptr + group_id * num_blocks_stride
+    num_blocks = tl.load(
+        group_num_blocks_ptr + req_idx, mask=(~padded) & (req_idx >= 0), other=0
+    )
+    if OPTIONAL_GROUPS:
+        padded = padded | (num_blocks == 0)
+    if padded:
         for i in tl.range(0, max_num_blocks, BLOCK_SIZE):
             offset = i + tl.arange(0, BLOCK_SIZE)
             tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
         return
-
-    req_idx = tl.load(batch_idx_to_req_idx + batch_idx)
-    group_num_blocks_ptr = num_blocks_ptr + group_id * num_blocks_stride
-    num_blocks = tl.load(group_num_blocks_ptr + req_idx)
 
     src_block_table_ptr = _load_ptr(src_block_table_ptrs + group_id, tl.int32)
     src_row_ptr = src_block_table_ptr + req_idx * stride
@@ -366,6 +376,9 @@ def _compute_slot_mappings_kernel(
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
+    GROUP_LENGTHS=None,
+    GROUP_STRIDE: tl.constexpr = 0,
+    OPTIONAL_GROUPS: tl.constexpr = False,
 ):
     # kv cache group id
     group_id = tl.program_id(0)
@@ -394,6 +407,13 @@ def _compute_slot_mappings_kernel(
     # idx_mapping == -1 marks a dummy (or CUDA-graph padding) request that owns
     # no blocks: never read its block-table row and emit PAD for its tokens.
     is_real_req = req_state_idx >= 0
+    if OPTIONAL_GROUPS:
+        length = tl.load(
+            GROUP_LENGTHS + group_id * GROUP_STRIDE + req_state_idx,
+            mask=is_real_req,
+            other=0,
+        )
+        is_real_req = is_real_req & (length > 0)
     start_idx = tl.load(query_start_loc + batch_idx)
     end_idx = tl.load(query_start_loc + batch_idx + 1)
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):

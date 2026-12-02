@@ -279,7 +279,9 @@ class KVCacheManager:
             return 0
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
+            request.block_hashes,
+            request.num_tokens - 1,
+            skipped=self.coordinator.skipped_groups(request),
         )
         return num_computed_tokens
 
@@ -290,13 +292,19 @@ class KVCacheManager:
             request
         ):
             return num_tokens
+        skipped = self.coordinator.skipped_groups(request)
+        group_ids = self.prefix_probe_group_ids
+        if skipped:
+            group_ids = [i for i in group_ids if i not in skipped]
+        if not group_ids:
+            return num_tokens
         block_size = self.block_pool.hash_block_size
         block_hashes = request.block_hashes
         # The last token is always recomputed.
         max_blocks = min(len(block_hashes), (request.num_tokens - 1) // block_size)
         num_blocks = num_tokens // block_size
         while num_blocks < max_blocks and self.block_pool.get_cached_block(
-            block_hashes[num_blocks], self.prefix_probe_group_ids
+            block_hashes[num_blocks], group_ids
         ):
             num_blocks += 1
         return num_blocks * block_size
@@ -351,7 +359,10 @@ class KVCacheManager:
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length, request.num_tokens
+                request.block_hashes,
+                max_cache_hit_length,
+                request.num_tokens,
+                skipped=self.coordinator.skipped_groups(request),
             )
         )
 
@@ -410,9 +421,15 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        skipped = coordinator.skipped_groups(request)
+        if coordinator.full_attention_group_id in skipped:
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
         fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-            request.block_hashes, max_cache_hit_length, request.num_tokens
+            request.block_hashes,
+            max_cache_hit_length,
+            request.num_tokens,
+            skipped=self.coordinator.skipped_groups(request),
         )
         if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits):
             # A lagging group hit deeper than full attention means its
@@ -423,7 +440,16 @@ class KVCacheManager:
         num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        return (
+            blocks,
+            num_local,
+            0,
+            any(
+                hit < num_local
+                for i, hit in enumerate(per_group_hits)
+                if i not in skipped
+            ),
+        )
 
     def allocate_slots(
         self,
@@ -582,6 +608,7 @@ class KVCacheManager:
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+                skipped=self.coordinator.skipped_groups(request),
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
@@ -620,6 +647,7 @@ class KVCacheManager:
         )
 
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+            skipped=self.coordinator.skipped_groups(request),
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -657,6 +685,7 @@ class KVCacheManager:
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
+                skipped=self.coordinator.skipped_groups(request),
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,
                 num_local_computed_tokens=num_local_computed_tokens,
@@ -670,6 +699,7 @@ class KVCacheManager:
             num_tokens_need_slot,
             num_tokens_main_model,
             num_encoder_tokens,
+            skipped=self.coordinator.skipped_groups(request),
         )
 
         # P/D: delay caching blocks if we have to recv from
@@ -878,6 +908,9 @@ class KVCacheManager:
             self.kv_cache_config.kv_cache_groups,
             strict=True,
         ):
+            if not group_blocks and group.enabled_for is not None:
+                truncated.append([])
+                continue
             if not group.prefix_cacheable:
                 # Scratch groups (e.g. the CSA compressor ring) hold a fixed
                 # block covering no token range, so a lookup result never
@@ -910,7 +943,7 @@ class KVCacheManager:
         would wipe its valid prefix.
         """
         for mgr in self.coordinator.single_type_managers:
-            if mgr.records_new_block_ids:
+            if mgr.records_new_block_ids and request_id in mgr.req_to_blocks:
                 assert start_token % mgr.block_size == 0
                 start_idx = start_token // mgr.block_size
                 blocks = mgr.req_to_blocks[request_id]

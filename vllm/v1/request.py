@@ -88,6 +88,7 @@ class Request:
         self.request_id = request_id
         self.client_index = client_index
         self.priority = priority
+        self.skipped_kv_groups: frozenset[int] | None = None
         self.sampling_params = sampling_params
         self.pooling_params = pooling_params
         self.lora_request = lora_request

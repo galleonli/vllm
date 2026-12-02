@@ -131,6 +131,11 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        self.optional_groups = [
+            (i, g.enabled_for)
+            for i, g in enumerate(kv_cache_config.kv_cache_groups)
+            if g.enabled_for is not None
+        ]
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
@@ -143,6 +148,18 @@ class KVCacheCoordinator(ABC):
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
 
+    def skipped_groups(self, request: Request) -> frozenset[int]:
+        if not self.optional_groups:
+            return frozenset()
+        if request.skipped_kv_groups is None:
+            args = (
+                request.sampling_params.extra_args if request.sampling_params else None
+            )
+            request.skipped_kv_groups = frozenset(
+                i for i, enabled in self.optional_groups if not enabled(args)
+            )
+        return request.skipped_kv_groups
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -154,10 +171,12 @@ class KVCacheCoordinator(ABC):
         num_tokens_main_model: int,
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
+        skipped: frozenset[int] = frozenset(),
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
         Args:
+            skipped: Group IDs disabled for this request.
             request_id: The request ID.
             num_tokens: The total number of tokens that need a slot (including
                 tokens that are already allocated).
@@ -189,6 +208,8 @@ class KVCacheCoordinator(ABC):
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
+            if i in skipped:
+                continue
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
@@ -229,11 +250,13 @@ class KVCacheCoordinator(ABC):
         num_external_computed_tokens: int,
         num_tokens_main_model: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        skipped: frozenset[int] = frozenset(),
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
             blocks for external computed tokens (if any).
 
         Args:
+            skipped: Group IDs disabled for this request.
             request_id: The request ID.
             new_computed_blocks: The new computed blocks just hitting the
                 prefix cache.
@@ -258,6 +281,8 @@ class KVCacheCoordinator(ABC):
         # ensures an earlier group's external `get_new_blocks` cannot evict a
         # later group's not-yet-touched cache-hit blocks.
         for i, manager in enumerate(self.single_type_managers):
+            if i in skipped:
+                continue
             manager.add_local_computed_blocks(
                 request_id,
                 new_computed_blocks[i],
@@ -266,6 +291,8 @@ class KVCacheCoordinator(ABC):
             )
         if num_external_computed_tokens > 0:
             for i, manager in enumerate(self.single_type_managers):
+                if i in skipped:
+                    continue
                 manager.allocate_external_computed_blocks(
                     request_id,
                     num_local_computed_tokens,
@@ -280,11 +307,13 @@ class KVCacheCoordinator(ABC):
         num_tokens: int,
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
+        skipped: frozenset[int] = frozenset(),
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
 
         Args:
+            skipped: Group IDs disabled for this request.
             request_id: The request ID.
             num_tokens: The total number of tokens that need a slot (including
                 tokens that are already allocated).
@@ -306,7 +335,9 @@ class KVCacheCoordinator(ABC):
                 else num_tokens,
                 num_tokens_main_model,
             )
-            for manager in self.single_type_managers
+            if i not in skipped
+            else []
+            for i, manager in enumerate(self.single_type_managers)
         )
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
@@ -329,6 +360,8 @@ class KVCacheCoordinator(ABC):
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
+            if self.optional_groups and request.request_id not in manager.req_to_blocks:
+                continue
             if not manager.enable_caching:
                 continue
             manager.cache_blocks(
@@ -370,6 +403,8 @@ class KVCacheCoordinator(ABC):
 
         """
         for manager in self.single_type_managers:
+            if self.optional_groups and request.request_id not in manager.req_to_blocks:
+                continue
             manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
 
@@ -389,6 +424,8 @@ class KVCacheCoordinator(ABC):
         """
         blocks: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
+            if self.optional_groups and request.request_id not in manager.req_to_blocks:
+                continue
             manager.cache_blocks_on_free(request)
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
@@ -412,6 +449,8 @@ class KVCacheCoordinator(ABC):
 
         """
         for manager in self.single_type_managers:
+            if self.optional_groups and request_id not in manager.req_to_blocks:
+                continue
             manager.remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
@@ -429,6 +468,7 @@ class KVCacheCoordinator(ABC):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        skipped: frozenset[int] = frozenset(),
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Returns the per-group hit blocks, the hit length, and the number of
         `num_uncached_common_prefix_tokens` (a shared prefix that a
@@ -485,6 +525,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        skipped: frozenset[int] = frozenset(),
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(self.num_single_type_manager)
@@ -541,7 +582,10 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        skipped: frozenset[int] = frozenset(),
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        if 0 in skipped:
+            return ([],), 0, 0
         hit_blocks, hit_length = self.single_type_managers[0].find_longest_cache_hit(
             block_hashes=block_hashes,
             max_length=max_cache_hit_length,
@@ -687,11 +731,21 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
+    def _lookups_for(self, skipped: frozenset[int]):
+        if not skipped:
+            return self.attention_groups
+        return [
+            group._replace(group_ids=ids)
+            for group in self.attention_groups
+            if (ids := [i for i in group.group_ids if i not in skipped])
+        ]
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        skipped: frozenset[int] = frozenset(),
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """Find the longest cache hit using an iterative fixed-point algorithm.
 
@@ -701,6 +755,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         bounded below by 0.
 
         Args:
+            skipped: Group IDs disabled for this request.
             block_hashes: The block hashes of the request.
             max_cache_hit_length: The maximum length of the cache hit.
             num_request_tokens: The request length; see the base class.
@@ -722,14 +777,17 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
         # Simple hybrid (1 full attn + 1 other): one iteration suffices.
         # Full attn is always first if it exists.
-        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
-            self.attention_groups[0].manager_cls, FullAttentionManager
+        lookups = self._lookups_for(skipped)
+        if not lookups:
+            return tuple([] for _ in range(num_groups)), 0, 0
+        is_simple_hybrid = len(lookups) == 2 and issubclass(
+            lookups[0].manager_cls, FullAttentionManager
         )
 
         while True:
             curr_hit_length = hit_length
 
-            for manager_config, block_size, group_ids in self.attention_groups:
+            for manager_config, block_size, group_ids in lookups:
                 manager_cls = manager_config.manager_cls
                 first_group_id = group_ids[0]
                 cached_blocks = hit_blocks_by_group[first_group_id]
@@ -769,7 +827,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
         # Truncate every full-attention group (target and draft) blocks
         # to final hit_length.
-        for group in self.attention_groups:
+        for group in lookups:
             if not issubclass(group.manager_cls, FullAttentionManager):
                 continue
             manager = self.single_type_managers[group.group_ids[0]]
@@ -795,6 +853,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
+        skipped: frozenset[int] = frozenset(),
     ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
         """Like find_longest_cache_hit but evaluates each group independently.
 
@@ -808,7 +867,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
 
-        for manager_config, block_size, group_ids in self.attention_groups:
+        for manager_config, block_size, group_ids in self._lookups_for(skipped):
             manager_cls = manager_config.manager_cls
             manager = self.single_type_managers[group_ids[0]]
             blocks, group_hit = manager_cls.find_longest_cache_hit(

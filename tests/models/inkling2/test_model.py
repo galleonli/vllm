@@ -652,3 +652,55 @@ def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, token
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
     assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+
+
+def test_tiny_looped_model_request_cache_blocks(tmp_path, monkeypatch):
+    """Compare allocator IDs and layer pages for the same prefill on real engines."""
+    from vllm import envs
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+
+    def count(overrides, counts):
+        llm = _tiny_looped_llm(tmp_path, overrides, 0.08)
+        engine = llm.llm_engine
+        manager = engine.engine_core.engine_core.scheduler.kv_cache_manager
+        samples = []
+        for n in counts:
+            req_id = engine.add_request(
+                str(n),
+                {"prompt_token_ids": list(range(2, 150))},
+                SamplingParams(
+                    max_tokens=8,
+                    temperature=0,
+                    ignore_eos=True,
+                    detokenize=False,
+                    extra_args=None if n is None else {"loops": n},
+                ),
+            )
+            engine.step()
+            rows = manager.get_blocks(req_id).blocks
+            groups = manager.kv_cache_config.kv_cache_groups
+            live_counts = [sum(not b.is_null for b in row) for row in rows]
+            assert any(live_counts)
+            samples.append(
+                (
+                    sum(live_counts),
+                    sum(
+                        count * len(g.layer_names)
+                        for count, g in zip(live_counts, groups, strict=True)
+                    ),
+                )
+            )
+            while engine.has_unfinished_requests():
+                engine.step()
+        del engine, llm
+        cleanup_dist_env_and_memory()
+        return samples
+
+    mixed = count({"loop_max_passes": 3}, [1, 2, 3])
+    fixed = [count({"loop_num_passes": n}, [None])[0] for n in (1, 2, 3)]
+    print("Allocator IDs and per-layer pages, variable and fixed:", mixed, fixed)
+    assert mixed[0][0] < mixed[1][0] < mixed[2][0]
+    assert [row[1] for row in mixed] == [row[1] for row in fixed]
+    assert [row[0] for row in mixed] == [row[0] for row in fixed]

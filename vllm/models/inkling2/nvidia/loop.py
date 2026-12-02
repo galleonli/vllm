@@ -17,8 +17,10 @@ every row enters the coda from the state of its own last pass; the batch's
 largest count selects the CUDA graphs (one set per count).
 """
 
+from collections import defaultdict
 from collections.abc import Hashable, Sequence
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -44,6 +46,21 @@ from .ops.linear import linear_k_groups
 from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
 from .ops.loop import blend_rms_norm, pair_rms_norm
 from .sconv import conv_metadata
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+
+@dataclass(frozen=True)
+class _UsesPass:
+    number: int
+    default: int
+
+    def __call__(self, extra_args: dict[str, Any] | None) -> bool:
+        n = (extra_args or {}).get("loops")
+        return (self.default if n is None else n) >= self.number
+
 
 LOOP_STREAMS = ("attn", "k", "v", "mlp")
 
@@ -539,6 +556,35 @@ class Inkling2LoopModelState(DefaultModelState):
 class Inkling2LoopForConditionalGeneration(Inkling2ForConditionalGeneration):
     """The `inkling2_loop` checkpoints' architecture name; the model is
     `Inkling2ForConditionalGeneration` with an `Inkling2LoopModel`."""
+
+    @classmethod
+    def get_kv_cache_groups(
+        cls, vllm_config: "VllmConfig", layer_configs: dict[str, "KVCacheLayerConfig"]
+    ) -> list["KVCacheGroup"]:
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        text = vllm_config.model_config.hf_text_config
+        if text.loop_max_passes is None:
+            return get_kv_cache_groups(vllm_config, layer_configs)
+
+        stages: dict[int, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+        for name, config in layer_configs.items():
+            parts = name.split(".")
+            stage = 0
+            if (
+                "layers" in parts
+                and int(parts[parts.index("layers") + 1]) in text.loop_core_layers
+            ):
+                suffix = parts[-1]
+                stage = 1 + (int(suffix[4:]) if suffix.startswith("pass") else 0)
+            stages[stage][name] = config
+        groups = []
+        for stage, configs in sorted(stages.items()):
+            for group in get_kv_cache_groups(vllm_config, configs):
+                if stage > 1:
+                    group.enabled_for = _UsesPass(stage, text.default_loop_passes)
+                groups.append(group)
+        return groups
 
     @staticmethod
     def get_model_state_cls() -> type[Inkling2LoopModelState]:
